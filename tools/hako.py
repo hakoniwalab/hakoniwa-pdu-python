@@ -8,12 +8,15 @@ import platform
 import shutil
 import subprocess
 import sys
+import sysconfig
+from fnmatch import fnmatch
 from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 from typing import Any, Dict, Mapping
 
 
 DEFAULT_MANIFEST = "hakoniwa-build.yaml"
+FOUNDATION_PYTHON_FLOOR = (3, 12)
 
 
 class HakoError(RuntimeError):
@@ -244,10 +247,131 @@ def _require_hakopy(ctx: Context) -> Path:
     return hakopy
 
 
+def _normalized_python_abi(soabi: str, extension_suffix: str) -> str:
+    if soabi:
+        return soabi
+    suffix = extension_suffix.strip()
+    for extension in (".pyd", ".so"):
+        if suffix.endswith(extension):
+            tag = suffix[1 : -len(extension)] if suffix.startswith(".") else ""
+            return tag if tag and tag not in {"pyd", "so"} else ""
+    return ""
+
+
+def _runtime_python_metadata() -> Dict[str, Any]:
+    extension_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ""
+    return {
+        "implementation": platform.python_implementation(),
+        "major": sys.version_info.major,
+        "minor": sys.version_info.minor,
+        "soabi": _normalized_python_abi(
+            sysconfig.get_config_var("SOABI") or "", extension_suffix
+        ),
+    }
+
+
+def _version_floor(value: Any) -> tuple[int, int] | None:
+    if not isinstance(value, str):
+        return None
+    parts = value.split(".")
+    if len(parts) != 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
+def _python_contract_error(
+    python_contract: Mapping[str, Any],
+    runtime: Mapping[str, Any] | None = None,
+) -> str | None:
+    runtime = _runtime_python_metadata() if runtime is None else runtime
+    binding_mode = python_contract.get("binding_mode")
+    if binding_mode == "abi3":
+        floor = _version_floor(python_contract.get("abi_floor"))
+        if floor is None:
+            return "Core abi3 Receipt has an invalid or missing python.abi_floor"
+        if python_contract.get("implementation") != "CPython":
+            return "Core abi3 Receipt must declare CPython"
+        if runtime.get("implementation") != "CPython":
+            return "Core abi3 hakopy requires CPython"
+        version = runtime.get("major"), runtime.get("minor")
+        if not all(isinstance(part, int) for part in version) or version < floor:
+            return (
+                "Core abi3 hakopy requires CPython "
+                f"{floor[0]}.{floor[1]} or later"
+            )
+        return None
+    if binding_mode == "soabi" or (
+        binding_mode is None and python_contract.get("soabi")
+    ):
+        expected = python_contract.get("soabi")
+        if not isinstance(expected, str) or not expected:
+            return "Core soabi Receipt has an invalid or missing python.soabi"
+        if runtime.get("soabi") != expected:
+            return (
+                "Core hakopy SOABI does not match the selected Python: "
+                f"Receipt={expected}, Python={runtime.get('soabi') or 'unavailable'}"
+            )
+        return None
+    if binding_mode not in {None, "legacy"}:
+        return f"Core Receipt has unsupported python.binding_mode: {binding_mode}"
+    return None
+
+
+def _is_hakopy_extension(path: Path) -> bool:
+    return any(
+        fnmatch(path.name, pattern)
+        for pattern in (
+            "hakopy.so",
+            "hakopy.pyd",
+            "hakopy.abi3.so",
+            "hakopy.cpython-*.so",
+            "hakopy.cp*-*.pyd",
+        )
+    )
+
+
+def _remove_stale_hakopy_artifacts(expected: Path) -> list[Path]:
+    removed: list[Path] = []
+    for candidate in expected.parent.iterdir():
+        if candidate == expected or not candidate.is_file():
+            continue
+        if _is_hakopy_extension(candidate):
+            candidate.unlink()
+            removed.append(candidate)
+            print(f"Removed stale hakopy artifact: {candidate}")
+    return removed
+
+
+def _visible_hakopy_artifacts(
+    ctx: Context, search_paths: list[str] | None = None
+) -> list[Path]:
+    roots = list(sys.path if search_paths is None else search_paths)
+    if ctx.core_root is not None:
+        roots.append(str(ctx.core_root / "share" / "hakoniwa" / "python"))
+    found: set[Path] = set()
+    for entry in roots:
+        root = Path(entry or Path.cwd())
+        if not root.is_dir():
+            continue
+        for candidate in root.iterdir():
+            if candidate.is_file() and _is_hakopy_extension(candidate):
+                found.add(candidate.resolve())
+    return sorted(found)
+
+
+def _is_supported_foundation_python(major: int, minor: int) -> bool:
+    return major == 3 and minor >= FOUNDATION_PYTHON_FLOOR[1]
+
+
 def doctor(ctx: Context) -> list[str]:
     errors: list[str] = []
-    if sys.version_info < (3, 12):
-        errors.append("Python 3.12 or newer is required")
+    if not _is_supported_foundation_python(
+        sys.version_info.major, sys.version_info.minor
+    ):
+        errors.append("Python 3.12 or later is required")
     for module in ("pip",):
         result = subprocess.run(
             [sys.executable, "-c", f"import {module}"],
@@ -257,9 +381,20 @@ def doctor(ctx: Context) -> list[str]:
         if result.returncode:
             errors.append(f"Python build prerequisite is missing: {module}")
     try:
+        receipt = _read_core_receipt(ctx)
+        compatibility_error = _python_contract_error(receipt.get("python", {}))
+        if compatibility_error:
+            errors.append(compatibility_error)
         _require_hakopy(ctx)
     except HakoError as exc:
         errors.append(str(exc))
+    visible_hakopy = _visible_hakopy_artifacts(ctx)
+    if len(visible_hakopy) > 1:
+        print(
+            "WARNING: multiple hakopy extensions are visible to the selected Python: "
+            + ", ".join(str(path) for path in visible_hakopy),
+            file=sys.stderr,
+        )
     return errors
 
 
@@ -399,6 +534,8 @@ def _read_core_receipt(ctx: Context) -> Dict[str, Any]:
             "version",
             "major",
             "minor",
+            "abi",
+            "abi_floor",
             "soabi",
             "extension_suffix",
             "artifact",
@@ -512,6 +649,7 @@ def install(ctx: Context) -> None:
         ctx.root,
     )
     hakopy = _require_hakopy(ctx)
+    _remove_stale_hakopy_artifacts(hakopy)
     core_python = hakopy.parent
     (_site_packages(ctx) / "hakoniwa_foundation_core.pth").write_text(
         str(core_python) + "\n",

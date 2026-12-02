@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sysconfig
 import sys
 import tempfile
 import unittest
@@ -23,7 +24,31 @@ class ManifestTests(unittest.TestCase):
         artifact: str,
         *,
         create_artifact: bool = True,
+        binding_mode: str = "soabi",
+        abi_floor: str = "3.12",
+        soabi: str | None = None,
     ) -> Path:
+        if soabi is None:
+            soabi = HAKO._normalized_python_abi(
+                sysconfig.get_config_var("SOABI") or "",
+                sysconfig.get_config_var("EXT_SUFFIX") or "",
+            )
+        python_lines = [
+            "python:",
+            f"  binding_mode: {binding_mode}",
+            '  implementation: "CPython"',
+            '  version: "3.12.10"',
+        ]
+        if binding_mode == "abi3":
+            python_lines.extend(
+                [
+                    '  abi: "abi3"',
+                    f'  abi_floor: "{abi_floor}"',
+                ]
+            )
+        elif binding_mode == "soabi":
+            python_lines.append(f'  soabi: "{soabi}"')
+        python_lines.append(f'  artifact: "{artifact}"')
         receipt = (
             core_root
             / "share"
@@ -42,11 +67,7 @@ class ManifestTests(unittest.TestCase):
                     '  source_revision: "core-revision"',
                     "build_limits:",
                     "  asset_num: 16",
-                    "python:",
-                    "  binding_mode: soabi",
-                    '  implementation: "CPython"',
-                    '  version: "3.12.10"',
-                    f'  artifact: "{artifact}"',
+                    *python_lines,
                 ]
             )
             + "\n",
@@ -133,6 +154,99 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(
                 commands,
                 [[sys.executable, "-c", "import pip"]],
+            )
+
+    def test_abi3_receipt_accepts_supported_cpython_metadata(self):
+        contract = {
+            "binding_mode": "abi3",
+            "implementation": "CPython",
+            "abi_floor": "3.12",
+        }
+        for minor in (12, 13, 14):
+            with self.subTest(minor=minor):
+                self.assertIsNone(
+                    HAKO._python_contract_error(
+                        contract,
+                        {
+                            "implementation": "CPython",
+                            "major": 3,
+                            "minor": minor,
+                            "soabi": f"cpython-3{minor}",
+                        },
+                    )
+                )
+
+    def test_abi3_receipt_rejects_cpython_311_metadata(self):
+        error = HAKO._python_contract_error(
+            {
+                "binding_mode": "abi3",
+                "implementation": "CPython",
+                "abi_floor": "3.12",
+            },
+            {
+                "implementation": "CPython",
+                "major": 3,
+                "minor": 11,
+                "soabi": "cpython-311",
+            },
+        )
+        self.assertIn("3.12 or later", error)
+
+    def test_soabi_receipt_requires_exact_soabi(self):
+        contract = {"binding_mode": "soabi", "soabi": "cpython-312-test"}
+        runtime = {
+            "implementation": "CPython",
+            "major": 3,
+            "minor": 12,
+            "soabi": "cpython-312-test",
+        }
+        self.assertIsNone(HAKO._python_contract_error(contract, runtime))
+        runtime["soabi"] = "cpython-313-test"
+        self.assertIn("does not match", HAKO._python_contract_error(contract, runtime))
+
+    def test_old_receipt_with_soabi_still_requires_exact_match(self):
+        runtime = {
+            "implementation": "CPython",
+            "major": 3,
+            "minor": 12,
+            "soabi": "cpython-312-test",
+        }
+        self.assertIsNone(
+            HAKO._python_contract_error({"soabi": "cpython-312-test"}, runtime)
+        )
+        self.assertIn(
+            "does not match",
+            HAKO._python_contract_error({"soabi": "cpython-311-test"}, runtime),
+        )
+
+    def test_foundation_python_accepts_312_and_314_but_rejects_311(self):
+        self.assertFalse(HAKO._is_supported_foundation_python(3, 11))
+        self.assertTrue(HAKO._is_supported_foundation_python(3, 12))
+        self.assertTrue(HAKO._is_supported_foundation_python(3, 14))
+        self.assertFalse(HAKO._is_supported_foundation_python(4, 0))
+
+    def test_stale_hakopy_cleanup_keeps_only_receipt_artifact(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            python_dir = Path(temp_dir)
+            expected = python_dir / "hakopy.abi3.so"
+            expected.touch()
+            stale = [
+                python_dir / "hakopy.so",
+                python_dir / "hakopy.cpython-312-test.so",
+                python_dir / "hakopy.cp312-win_amd64.pyd",
+                python_dir / "hakopy.pyd",
+            ]
+            for path in stale:
+                path.touch()
+            unrelated = python_dir / "hakopy-helper.so"
+            unrelated.touch()
+
+            removed = HAKO._remove_stale_hakopy_artifacts(expected)
+
+            self.assertEqual(set(removed), set(stale))
+            self.assertEqual(
+                sorted(path.name for path in python_dir.iterdir()),
+                ["hakopy-helper.so", "hakopy.abi3.so"],
             )
 
     def test_hakopy_path_uses_windows_soabi_artifact_from_core_receipt(self):
@@ -384,6 +498,8 @@ class ManifestTests(unittest.TestCase):
                 HAKO,
                 "_require_hakopy",
                 return_value=hakopy,
+            ), patch.object(
+                HAKO, "_remove_stale_hakopy_artifacts"
             ), patch.object(
                 HAKO, "pip_show", return_value={
                     "Name": "hakoniwa-pdu",

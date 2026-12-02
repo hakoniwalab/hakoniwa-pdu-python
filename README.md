@@ -38,15 +38,19 @@ binding is resolved from the installed Core Component Receipt:
   -> python.artifact
 ```
 
-The declared artifact may use the platform's ABI-tagged extension name, such
-as `hakopy.cp312-win_amd64.pyd` on Windows. `doctor` and `install` use this
-same Receipt declaration and reject a missing artifact, an incompatible
-extension, or a path outside the Core install prefix. They do not create or
-rename an undeclared `hakopy.pyd`/`hakopy.so` compatibility copy. For a legacy
-Core Receipt that predates `python.artifact`, only one extension recognized by
-the running Python interpreter may be selected; no candidate or multiple
-candidates are rejected. The final `import hakopy` smoke check runs with the
-Foundation virtual environment.
+The declared artifact may be the Stable ABI name `hakopy.abi3.so` on macOS or
+Linux, the Stable ABI artifact `hakopy.pyd` on Windows, or a platform's
+ABI-tagged name such as `hakopy.cp312-win_amd64.pyd`. An `abi3` Receipt is
+compatible with CPython at or above its `abi_floor`; a `soabi` Receipt still
+requires an exact SOABI match. `doctor` and `install` use the same Receipt
+declaration and reject a missing artifact, an incompatible extension, or a path
+outside the Core install prefix. Installation removes only other known hakopy
+extension names from that directory and does not create or rename an undeclared
+compatibility copy. `doctor` also warns if multiple hakopy extensions are
+visible. For a legacy Core Receipt that predates `python.artifact`, only one
+extension recognized by the running Python interpreter may be selected; no
+candidate or multiple candidates are rejected. The final `import hakopy` smoke
+check runs with the Foundation virtual environment.
 
 ### Environment Variables
 
