@@ -21,17 +21,8 @@ class OffsetMap:
         return ((value + 7) // 8) * 8
 
     def get_pdu_size(self, typename):
-        lines = self.get(typename)
-        size = 0
-        last_line = lines[-1]
-        last_offset = offset_parser.member_off(last_line)
-        if (offset_parser.is_varray(last_line)):
-            last_size = 8  # len + off
-        else:
-            last_size = offset_parser.member_size(last_line)
-
-        size = self.align8(last_offset + last_size + 8)
-        return size
+        # Existing buffer capacity calculation reserves an extra 8 bytes.
+        return self.align8(offset_parser.get_base_data_size(self.get(typename)) + 8)
 
     def find_filepath(self, path, filename):
         f_array = filename.split('/')

@@ -7,8 +7,7 @@ from select import select
 
 def parse_offset(filepath):
     with open(filepath) as f:
-        lines = f.readlines()
-        return lines
+        return [line for line in f if line.strip() and not line.lstrip().startswith("//")]
 
 def select_by_name(lines, name):
     for line in lines:
@@ -46,3 +45,15 @@ def member_off(data):
 
 def member_size(data):
     return int(data.split(":")[5])
+
+
+def get_base_data_size(lines):
+    """Return the end of the fixed fields, counting a varray reference as 8 bytes."""
+    return max(
+        (member_off(line) + (8 if is_varray(line) else member_size(line)) for line in lines),
+        default=0,
+    )
+
+
+def get_aligned_base_data_size(lines):
+    return (get_base_data_size(lines) + 7) & ~7

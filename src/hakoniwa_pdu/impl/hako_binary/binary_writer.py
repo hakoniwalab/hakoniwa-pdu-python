@@ -3,38 +3,10 @@
 import json
 import sys
 
+from ...pdu_msgs.pdu_utils import DynamicAllocator, build_pdu, get_binary
 from . import binary_io
 from . import offset_parser
 from . import offset_map
-
-class DynamicAllocator:
-    def __init__(self, is_heap: bool):
-        self.data = bytearray()
-        self.offset_map = {}
-        self.is_heap = is_heap
-
-    def add(self, bytes_data, expected_offset=None, key=None):
-        current_size = len(self.data)
-        #print(f"is_heap: {self.is_heap} current_size: {current_size} expected_offset: {expected_offset} len(bytes_data): {len(bytes_data)}")
-        if (current_size < expected_offset):
-            padding = bytearray(expected_offset - current_size)
-            self.data.extend(padding)
-        offset = len(self.data)
-        self.data.extend(bytes_data)
-        #print(f"add: {bytes_data} offset: {offset} len(self.data): {len(self.data)}")
-        if key:
-            self.offset_map[key] = offset
-        
-        return offset
-
-    def to_array(self):
-        return self.data
-
-    def size(self):
-        return len(self.data)
-
-    def get_offset(self, key):
-        return self.offset_map.get(key, None)
 
 class BinaryWriterContainer:
     def __init__(self):
@@ -47,39 +19,17 @@ def binary_write(offmap, binary_data, json_data, typename):
     bw_container = BinaryWriterContainer()
     binary_write_recursive(0, bw_container, offmap, base_allocator, json_data, typename)
 
-    # メタデータの設定
-    total_size = base_allocator.size() + bw_container.heap_allocator.size() + binary_io.PduMetaData.PDU_META_DATA_SIZE
-    bw_container.meta.total_size = total_size
-    bw_container.meta.heap_off = binary_io.PduMetaData.PDU_META_DATA_SIZE + base_allocator.size()
-
-    # binary_data のサイズを total_size に調整
-    if len(binary_data) < total_size:
-        binary_data.extend(bytearray(total_size - len(binary_data)))
-    elif len(binary_data) > total_size:
-        del binary_data[total_size:]
-
-    # メタデータをバッファにコピー
-    binary_io.writeBinary(binary_data, 0, bw_container.meta.to_bytes())
-
-    # 基本データをバッファにコピー
-    binary_io.writeBinary(binary_data, bw_container.meta.base_off, base_allocator.to_array())
-
-    # ヒープデータをバッファにコピー
-    binary_io.writeBinary(binary_data, bw_container.meta.heap_off, bw_container.heap_allocator.to_array())
-
-def get_binary(type, bin, elm_size):
-    if type == "string":
-        buffer = bytearray(elm_size)
-        buffer[:len(bin)] = bin
-        return buffer
-    else:
-        return bin
+    fixed_base_size = offset_parser.get_aligned_base_data_size(offmap.get(typename))
+    binary_data[:] = build_pdu(
+        base_allocator.to_array(), bw_container.heap_allocator.to_array(), fixed_base_size
+    )
 
 def binary_write_recursive(parent_off: int, bw_container: BinaryWriterContainer, offmap, allocator, json_data, typename):
     lines = offmap.get(typename)
-    for key in json_data:
-        line = offset_parser.select_by_name(lines, key)
-        if line is None:
+    # Visit fields in their defined order so JSON key order cannot change heap offsets.
+    for line in lines:
+        key = offset_parser.member_name(line)
+        if key not in json_data:
             continue
         type = offset_parser.member_type(line)
         off = offset_parser.member_off(line)
@@ -109,7 +59,7 @@ def binary_write_recursive(parent_off: int, bw_container: BinaryWriterContainer,
                 #    bin = get_binary(type, bin, offset_parser.member_size(line))
                 #    bw_container.heap_allocator.add(bin, expected_offset=0)
                 binary = binary_io.typeTobin_array(type, json_data[key], offset_parser.member_size(line))
-                bw_container.heap_allocator.add(binary, expected_offset=0)
+                bw_container.heap_allocator.add(binary)
                 a_b = array_size.to_bytes(4, byteorder='little')
                 o_b = offset_from_heap.to_bytes(4, byteorder='little')
                 allocator.add(a_b + o_b, expected_offset=parent_off + off)
@@ -125,10 +75,11 @@ def binary_write_recursive(parent_off: int, bw_container: BinaryWriterContainer,
             else:  # varray
                 offset_from_heap = bw_container.heap_allocator.size()
                 array_size = len(json_data[key])
+                one_elm_size = offset_parser.member_size(line)
+                # Reserve all element bodies before writing their nested heap payloads.
+                bw_container.heap_allocator.add(bytearray(array_size * one_elm_size))
                 for i, elm in enumerate(json_data[key]):
-                    one_elm_size = offset_parser.member_size(line)
-                    #binary_write_recursive(0, bw_container, offmap, bw_container.heap_allocator, elm, type)
-                    binary_write_recursive(parent_off + i * one_elm_size, bw_container, offmap, bw_container.heap_allocator, elm, type)
+                    binary_write_recursive(offset_from_heap + i * one_elm_size, bw_container, offmap, bw_container.heap_allocator, elm, type)
                 a_b = array_size.to_bytes(4, byteorder='little')
                 o_b = offset_from_heap.to_bytes(4, byteorder='little')
                 allocator.add(a_b + o_b, expected_offset=parent_off + off)

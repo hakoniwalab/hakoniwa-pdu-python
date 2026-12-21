@@ -97,6 +97,17 @@ Compact types file (`pdutypes.json`):
 ]
 ```
 
+### Native PDU buffer capacity
+
+Native PDU encoders follow the Registry's 8-byte alignment for the fixed
+region and the end of the heap. When configuring RPC or topic buffers that
+allocate `24 + baseSize + heapSize` bytes, round the maximum heap payload up
+to a multiple of 8 for each `heapSize` setting. For example, a fixed size of
+272 bytes and a maximum heap payload of 1 byte require `heapSize=8`, giving a
+capacity of 304 bytes. A message with an empty heap can use `heapSize=0`.
+
+See the [Registry binary format](https://github.com/hakoniwalab/hakoniwa-pdu-registry/blob/main/docs/specs/pdu-binary-format.md#rpc-buffer-capacity).
+
 ---
 
 ## 🚀 Quick Start (3 commands)

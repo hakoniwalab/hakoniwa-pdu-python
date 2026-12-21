@@ -67,18 +67,28 @@ def get_binary(type, bin, elm_size):
         return bin
 
 def create_pdu(base_data: bytes, heap_data: bytes = b'') -> bytes:
-    """
-    Assembles the final PDU bytes from base_data and heap_data.
+    """Assemble the final PDU bytes from base_data and heap_data."""
+    return bytes(build_pdu(base_data, heap_data))
+
+
+def build_pdu(base_data: bytes, heap_data: bytes, fixed_base_size=None) -> bytearray:
+    """Assemble a PDU with zero-padded fixed and heap regions.
+
+    Generated converters supply the aligned fixed size from the registry.
+    Heap offsets are relative to the packed heap, before its final padding.
     """
     base_size = len(base_data)
     heap_size = len(heap_data)
-    
-    aligned_base_size = (base_size + 7) & ~7
+
+    if fixed_base_size is None:
+        fixed_base_size = (base_size + 7) & ~7
+    if fixed_base_size < base_size or fixed_base_size % 8 != 0:
+        raise ValueError("BaseData exceeds its aligned fixed size")
     aligned_heap_size = (heap_size + 7) & ~7
 
-    total_size = _ALIGNED_PDU_META_SIZE + aligned_base_size + aligned_heap_size
+    total_size = _ALIGNED_PDU_META_SIZE + fixed_base_size + aligned_heap_size
     base_offset = _ALIGNED_PDU_META_SIZE
-    heap_offset = _ALIGNED_PDU_META_SIZE + aligned_base_size
+    heap_offset = _ALIGNED_PDU_META_SIZE + fixed_base_size
 
     pdu_buffer = bytearray(total_size)
 
@@ -95,7 +105,7 @@ def create_pdu(base_data: bytes, heap_data: bytes = b'') -> bytes:
     if heap_size > 0:
         pdu_buffer[heap_offset : heap_offset + heap_size] = heap_data
 
-    return bytes(pdu_buffer)
+    return pdu_buffer
 
 def unpack_pdu(pdu_bytes: bytes) -> (dict, bytes, bytes):
     """
