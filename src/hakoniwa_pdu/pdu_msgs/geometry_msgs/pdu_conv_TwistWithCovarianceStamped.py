@@ -47,32 +47,11 @@ def binary_read_recursive_TwistWithCovarianceStamped(meta: binary_io.PduMetaData
 
 
 def py_to_pdu_TwistWithCovarianceStamped(py_obj: TwistWithCovarianceStamped) -> bytearray:
-    binary_data = bytearray()
     base_allocator = DynamicAllocator(False)
     bw_container = BinaryWriterContainer(binary_io.PduMetaData())
     binary_write_recursive_TwistWithCovarianceStamped(0, bw_container, base_allocator, py_obj)
 
-    # メタデータの設定
-    total_size = base_allocator.size() + bw_container.heap_allocator.size() + binary_io.PduMetaData.PDU_META_DATA_SIZE
-    bw_container.meta.total_size = total_size
-    bw_container.meta.heap_off = binary_io.PduMetaData.PDU_META_DATA_SIZE + base_allocator.size()
-
-    # binary_data のサイズを total_size に調整
-    if len(binary_data) < total_size:
-        binary_data.extend(bytearray(total_size - len(binary_data)))
-    elif len(binary_data) > total_size:
-        del binary_data[total_size:]
-
-    # メタデータをバッファにコピー
-    binary_io.writeBinary(binary_data, 0, bw_container.meta.to_bytes())
-
-    # 基本データをバッファにコピー
-    binary_io.writeBinary(binary_data, bw_container.meta.base_off, base_allocator.to_array())
-
-    # ヒープデータをバッファにコピー
-    binary_io.writeBinary(binary_data, bw_container.meta.heap_off, bw_container.heap_allocator.to_array())
-
-    return binary_data
+    return build_pdu(base_allocator.to_array(), bw_container.heap_allocator.to_array(), 472)
 
 def binary_write_recursive_TwistWithCovarianceStamped(parent_off: int, bw_container: BinaryWriterContainer, allocator, py_obj: TwistWithCovarianceStamped):
     # array_type: single 
